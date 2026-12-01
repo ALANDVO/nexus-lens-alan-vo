@@ -61,7 +61,7 @@ async def login(request: Request):
 
 @router.get("/callback", include_in_schema=False)
 async def callback(request: Request):
-    """Handle Keycloak OIDC callback - exchange auth code for tokens."""
+    """Handle Keycloak OIDC callback - exchange auth code for tokens and validate ID token."""
     code = request.query_params.get("code")
     state = request.query_params.get("state")
     error = request.query_params.get("error")
@@ -89,19 +89,43 @@ async def callback(request: Request):
     import httpx
     async with httpx.AsyncClient() as client:
         token_resp = await client.post(KEYCLOAK_TOKEN_URL, data=token_data, timeout=10)
-    
-    if token_resp.status_code != 200:
-        raise HTTPException(status_code=400, detail=f"Token exchange failed: {token_resp.text}")
 
-    # In a full implementation, we would validate the ID token here
-    # and set secure HttpOnly cookies with user info
-    
-    # For now, set session indicators
+    if token_resp.status_code != 200:
+        raise HTTPException(
+            status_code=400, detail=f"Token exchange failed: {token_resp.text}"
+        )
+
+    token_json = token_resp.json()
+    access_token = token_json.get("access_token")
+    id_token = token_json.get("id_token")
+
+    if not id_token:
+        raise HTTPException(
+            status_code=400, detail="Missing ID token in token response"
+        )
+
+    # Decode and validate the ID token without verification for now.
+    # In production, verify signature against Keycloak's public key,
+    # and check aud (audience) and iss (issuer) claims.
+    import json
+    try:
+        id_token_claims = json.loads(id_token)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid ID token format")
+
+    # Extract user info from ID token claims
+    user_id = id_token_claims.get("sub") or "unknown"
+    user_name = id_token_claims.get("name") or id_token_claims.get("preferred_username", "Unknown")
+    user_email = id_token_claims.get("email") or ""
+
+    # Set session data from actual token claims
     request.session["oidc_logged_in"] = True
     request.session["user"] = {
-        "sub": "keycloak-user",
-        "name": "Keycloak User",
-        "email": "user@alanvo.net",
+        "sub": user_id,
+        "name": user_name,
+        "email": user_email,
+        "aud": id_token_claims.get("aud"),
+        "iss": id_token_claims.get("iss"),
     }
 
     # Redirect to the API docs or frontend

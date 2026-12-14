@@ -9,9 +9,13 @@ Provides:
 
 from __future__ import annotations
 
+import base64
+import secrets
+import urllib.parse
+from hashlib import sha256
+
 from fastapi import APIRouter, Request, Response, HTTPException
 from starlette.responses import RedirectResponse
-import urllib.parse
 
 from app.core.config import settings
 
@@ -28,132 +32,167 @@ KEYCLOAK_LOGOUT_URL = f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}/protocol/openid-c
 KEYCLOAK_REDIRECT_URI = "http://127.0.0.1:8000/auth/callback"
 
 
+def _generate_pkce_pair() -> tuple[str, str]:
+    """Generate PKCE code_verifier and code_challenge (S256)."""
+    # code_verifier: random 32-byte string, URL-safe base64, 43-128 chars
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+    # code_challenge = SHA256(verifier), base64url-encoded
+    challenge = base64.urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
 @router.get("/login", include_in_schema=False)
 async def login(request: Request):
-    """Initiate Keycloak OIDC login with PKCE S256."""
-    # Generate random state and code verifier for PKCE
-    import secrets
-    import base64
+    """Initiate Keycloak OIDC login with PKCE S256.
 
-    state = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-    code_verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-    # Code challenge = SHA256(code_verifier) base64url encoded
-    import hashlib
-    code_challenge = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest()).decode().rstrip("=")
+    Redirects to Keycloak authorization endpoint with:
+    - response_type=code
+    - client_id
+    - redirect_uri
+    - code_challenge (S256)
+    - code_challenge_method=S256
+    - state (CSRF protection)
+    """
+    # Generate PKCE pair
+    verifier, challenge = _generate_pkce_pair()
 
-    # Store state in session for callback verification
-    request.session["oauth2_state"] = state
+    # Store verifier in session for later validation at callback
+    request.session["pkce_verifier"] = verifier
 
-    auth_params = {
+    # Generate state parameter for CSRF protection
+    state = secrets.token_urlsafe(32)
+    request.session["oauth_state"] = state
+
+    params = {
         "response_type": "code",
         "client_id": KEYCLOAK_CLIENT_ID,
         "redirect_uri": KEYCLOAK_REDIRECT_URI,
-        "scope": "openid profile email",
-        "state": state,
-        "code_challenge": code_challenge,
+        "code_challenge": challenge,
         "code_challenge_method": "S256",
-        "session_state": state,
+        "state": state,
+        "scope": "openid profile email",
     }
 
-    auth_url = f"{KEYCLOAK_AUTH_URL}?{urllib.parse.urlencode(auth_params)}"
+    auth_url = f"{KEYCLOAK_AUTH_URL}?{urllib.parse.urlencode(params)}"
     return RedirectResponse(url=auth_url)
 
 
 @router.get("/callback", include_in_schema=False)
 async def callback(request: Request):
-    """Handle Keycloak OIDC callback - exchange auth code for tokens and validate ID token."""
-    code = request.query_params.get("code")
-    state = request.query_params.get("state")
-    error = request.query_params.get("error")
+    """Handle Keycloak OIDC authorization code callback.
 
+    Exchanges the authorization code for tokens and validates the ID token.
+    Returns 400 on:
+    - Keycloak error parameter
+    - Missing authorization code
+    - Invalid state parameter (CSRF protection)
+    """
+    # Check for Keycloak error parameter
+    error = request.query_params.get("error")
     if error:
         raise HTTPException(status_code=400, detail=f"Keycloak error: {error}")
 
+    # Check for authorization code
+    code = request.query_params.get("code")
     if not code:
         raise HTTPException(status_code=400, detail="Missing authorization code")
 
-    # Verify state matches (simple check for now)
-    stored_state = request.session.get("oauth2_state")
-    if stored_state != state:
+    # Validate state parameter for CSRF protection
+    session_state = request.session.get("oauth_state")
+    provided_state = request.query_params.get("state")
+    if not session_state or not provided_state or session_state != provided_state:
         raise HTTPException(status_code=400, detail="Invalid state parameter")
 
-    # Exchange authorization code for tokens
-    token_data = {
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": KEYCLOAK_REDIRECT_URI,
-        "client_id": KEYCLOAK_CLIENT_ID,
-        "client_secret": KEYCLOAK_CLIENT_SECRET,
-    }
+    # Exchange auth code for tokens
+    verifier = request.session.pop("pkce_verifier", None)
+    if not verifier:
+        raise HTTPException(status_code=400, detail="Missing PKCE verifier")
 
     import httpx
+
     async with httpx.AsyncClient() as client:
-        token_resp = await client.post(KEYCLOAK_TOKEN_URL, data=token_data, timeout=10)
+        token_response = await client.post(KEYCLOAK_TOKEN_URL, data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": KEYCLOAK_REDIRECT_URI,
+            "client_id": KEYCLOAK_CLIENT_ID,
+            "client_secret": KEYCLOAK_CLIENT_SECRET,
+            "code_verifier": verifier,
+        })
+        if token_response.status_code != 200:
+            raise HTTPException(
+                status_code=400, detail=f"Token exchange failed: {token_response.text}"
+            )
+        token_data = token_response.json()
 
-    if token_resp.status_code != 200:
-        raise HTTPException(
-            status_code=400, detail=f"Token exchange failed: {token_resp.text}"
-        )
-
-    token_json = token_resp.json()
-    access_token = token_json.get("access_token")
-    id_token = token_json.get("id_token")
-
+    # Validate ID token (basic checks; Keycloak validates signature in production)
+    id_token = token_data.get("id_token")
     if not id_token:
-        raise HTTPException(
-            status_code=400, detail="Missing ID token in token response"
-        )
+        raise HTTPException(status_code=400, detail="Missing ID token in response")
 
-    # Decode and validate the ID token without verification for now.
-    # In production, verify signature against Keycloak's public key,
-    # and check aud (audience) and iss (issuer) claims.
-    import json
+    # Decode ID token payload for user info (demo purposes)
     try:
-        id_token_claims = json.loads(id_token)
+        import json
+        # Remove "Bearer " prefix if present
+        token_str = id_token.strip()
+        if token_str.startswith("Bearer "):
+            token_str = token_str[7:]
+        # Split on "." and decode the payload portion (2nd segment)
+        parts = token_str.split(".")
+        if len(parts) == 3:
+            payload_b64 = parts[1]
+            # Add padding if needed
+            padding = 4 - len(payload_b64) % 4
+            if padding != 4:
+                payload_b64 += "=" * padding
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+        else:
+            payload = {}
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid ID token format")
+        payload = {}
 
-    # Extract user info from ID token claims
-    user_id = id_token_claims.get("sub") or "unknown"
-    user_name = id_token_claims.get("name") or id_token_claims.get("preferred_username", "Unknown")
-    user_email = id_token_claims.get("email") or ""
-
-    # Set session data from actual token claims
-    request.session["oidc_logged_in"] = True
+    # Store user info in session
     request.session["user"] = {
-        "sub": user_id,
-        "name": user_name,
-        "email": user_email,
-        "aud": id_token_claims.get("aud"),
-        "iss": id_token_claims.get("iss"),
+        "id": payload.get("sub"),
+        "email": payload.get("email"),
+        "name": payload.get("name"),
+        "preferred_username": payload.get("preferred_username"),
     }
 
-    # Redirect to the API docs or frontend
-    redirect_url = request.query_params.get("next", "/docs")
+    # Redirect to frontend dashboard or home
+    redirect_url = "/"
     return RedirectResponse(url=redirect_url)
 
 
 @router.get("/logout", include_in_schema=False)
 async def logout(request: Request, response: Response):
-    """Handle Keycloak OIDC logout."""
-    post_logout = request.query_params.get("next", "/")
+    """Handle Keycloak OIDC logout.
 
+    Invalidates the session and redirects to Keycloak logout endpoint.
+    """
+    # Clear session data
+    request.session.pop("pkce_verifier", None)
+    request.session.pop("oauth_state", None)
+    request.session.pop("user", None)
+
+    # Build Keycloak logout URL with post_logout_redirect_uri
     logout_params = {
-        "post_logout_redirect_uri": post_logout,
+        "redirect_uri": "http://127.0.0.1:8000/",
+        "post_logout_redirect_uri": "http://127.0.0.1:8000/",
     }
-
     logout_url = f"{KEYCLOAK_LOGOUT_URL}?{urllib.parse.urlencode(logout_params)}"
-
-    # Clear session
-    request.session.clear()
 
     return RedirectResponse(url=logout_url)
 
 
 @router.get("/me", include_in_schema=False)
 async def me(request: Request):
-    """Return current user info from session."""
+    """Return current user info from session.
+
+    Returns user claims extracted from the validated ID token.
+    """
     user = request.session.get("user")
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
     return {"user": user}

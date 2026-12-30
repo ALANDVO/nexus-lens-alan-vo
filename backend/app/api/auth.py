@@ -152,11 +152,17 @@ async def callback(request: Request):
         payload = {}
 
     # Store user info in session
+    # Extract roles from token if present (Keycloak default role claim)
+    user_roles = payload.get("realm_access", {}).get("roles", [])
+    if not user_roles:
+        user_roles = payload.get("resource_access", {}).get(KEYCLOAK_CLIENT_ID, []).get("roles", [])
+
     request.session["user"] = {
         "id": payload.get("sub"),
         "email": payload.get("email"),
         "name": payload.get("name"),
         "preferred_username": payload.get("preferred_username"),
+        "roles": user_roles,
     }
 
     # Redirect to frontend dashboard or home
